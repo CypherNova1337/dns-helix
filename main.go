@@ -4,13 +4,16 @@ import (
 	"bufio"
 	"context"
 	_ "embed"
+	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"math/rand"
 	"net"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"regexp"
 	"sort"
 	"strconv"
@@ -23,7 +26,7 @@ import (
 	"golang.org/x/net/publicsuffix"
 )
 
-const version = "1.0.2"
+const version = "1.1.0"
 
 // Bundled defaults compiled into the binary so a scan works from any directory,
 // even when no words.txt / resolver list is present on disk. An on-disk file
@@ -35,20 +38,32 @@ var (
 	embeddedResolvers string
 )
 
-var (
-	// attemptedDomains tracks every domain that has been queued for resolution
-	// so the same name is never looked up twice, even when different mutation
-	// strategies produce overlapping permutations.
-	attemptedDomains sync.Map
-)
-
 const (
 	colorCyan  = "\033[96m"
 	colorReset = "\033[0m"
 
-	// maxLabels caps how deep a generated permutation may go so we don't emit
-	// absurdly long names that no resolver will ever answer.
+	// maxLabels caps how deep a seed may be before word insertion is skipped,
+	// so we don't emit absurdly long names that no resolver will ever answer.
 	maxLabels = 6
+
+	maxLabelLen = 63
+	maxNameLen  = 253
+
+	// wildcardProbes is how many random names are looked up under a parent
+	// zone to learn the addresses its wildcard record hands out.
+	wildcardProbes = 3
+
+	// Resume files list seeds (re-expanded on resume) one per line. Lines
+	// starting with exactPrefix are names that were already generated and are
+	// resolved as-is, never expanded again.
+	resumeHeader = "# dns-helix resume v2"
+	exactPrefix  = "="
+)
+
+var (
+	environments = []string{"dev", "staging", "uat", "prod", "test", "qa"}
+	regions      = []string{"us-east-1", "us-west-2", "eu-west-1", "eu-central-1", "ap-southeast-1"}
+	numRegex     = regexp.MustCompile(`\d{1,3}`)
 )
 
 // ASCII art banner
@@ -63,6 +78,10 @@ __/\\\\\\\\\\\\_____/\\\\\_____/\\\_____/\\\\\\\\\\\______________/\\\________/\
        _\/\\\\\\\\\\\\/___\/\\\___\//\\\\\_\///\\\\\\\\\\\/_____________\/\\\_______\/\\\_\/\\\\\\\\\\\\\\\_\/\\\\\\\\\\\\\\\__/\\\\\\\\\\\__/\\\/___\///\\\_
         _\////////////_____\///_____\/////____\///////////_______________\///________\///__\///////////////__\///////////////__\///////////__\///_______\///__
 ` + colorReset
+
+// ---------------------------------------------------------------------------
+// Input handling
+// ---------------------------------------------------------------------------
 
 // parseLines trims whitespace and drops blank/comment (#) lines, the shared
 // filtering used for both on-disk files and the embedded defaults.
@@ -87,166 +106,439 @@ func readLines(path string) ([]string, error) {
 	return parseLines(string(data)), nil
 }
 
-func partiateDomain(domain string) ([]string, string) {
-	domain = strings.ToLower(domain)
-	registeredDomain, err := publicsuffix.EffectiveTLDPlusOne(domain)
+// validName reports whether name is a syntactically valid hostname we are
+// willing to query: lowercase LDH labels (underscore allowed for service
+// names), no empty labels, and within the DNS length limits.
+func validName(name string) bool {
+	if name == "" || len(name) > maxNameLen {
+		return false
+	}
+	for _, label := range strings.Split(name, ".") {
+		if label == "" || len(label) > maxLabelLen || label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for i := 0; i < len(label); i++ {
+			c := label[i]
+			if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-' || c == '_') {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// normalizeDomain turns whatever upstream tools hand us (URLs, "*.wildcard"
+// entries, host:port, trailing dots, mixed case) into a bare lowercase
+// hostname, or "" if the line isn't a usable name.
+func normalizeDomain(s string) string {
+	s = strings.ToLower(strings.TrimSpace(s))
+	if i := strings.Index(s, "://"); i >= 0 {
+		s = s[i+3:]
+	}
+	if i := strings.IndexAny(s, "/?#"); i >= 0 {
+		s = s[:i]
+	}
+	if i := strings.LastIndexByte(s, '@'); i >= 0 {
+		s = s[i+1:]
+	}
+	if i := strings.LastIndexByte(s, ':'); i >= 0 {
+		s = s[:i]
+	}
+	for strings.HasPrefix(s, "*.") {
+		s = s[2:]
+	}
+	s = strings.Trim(s, ".")
+	if net.ParseIP(s) != nil || !validName(s) {
+		return ""
+	}
+	return s
+}
+
+// splitDomain separates a hostname into its subdomain labels and registrable
+// root ("a.b.example.co.uk" -> ["a","b"], "example.co.uk"). ok is false for
+// names that have no registrable part (bare TLDs, public suffixes), which must
+// never be expanded: permuting "com" would mean scanning other people's
+// domains.
+func splitDomain(domain string) (parts []string, root string, ok bool) {
+	root, err := publicsuffix.EffectiveTLDPlusOne(domain)
 	if err != nil {
-		parts := strings.Split(domain, ".")
-		if len(parts) > 1 {
-			if len(parts) > 2 {
-				return parts[:len(parts)-2], strings.Join(parts[len(parts)-2:], ".")
-			}
-			return parts[:len(parts)-1], parts[len(parts)-1]
-		}
-		return []string{}, domain
+		return nil, "", false
 	}
-	subdomainPart := strings.TrimSuffix(domain, "."+registeredDomain)
-	if subdomainPart == "" || subdomainPart == domain {
-		return []string{}, registeredDomain
+	if domain == root {
+		return nil, root, true
 	}
-	return strings.Split(subdomainPart, "."), registeredDomain
+	return strings.Split(strings.TrimSuffix(domain, "."+root), "."), root, true
 }
 
-func insertWordEveryIndex(parts []string, rootDomain string, words []string, resultsChan chan<- string) {
-	fullDomain := strings.Join(append(parts, rootDomain), ".")
-	if strings.Count(fullDomain, ".") > maxLabels {
-		return
-	}
-	for _, w := range words {
-		// Insert the word at every position, including the front (i == 0).
-		for i := 0; i <= len(parts); i++ {
-			newParts := make([]string, 0, len(parts)+1)
-			newParts = append(newParts, parts[:i]...)
-			newParts = append(newParts, w)
-			newParts = append(newParts, parts[i:]...)
-			resultsChan <- strings.Join(newParts, ".") + "." + rootDomain
-		}
-	}
-}
-
-var numRegex = regexp.MustCompile(`\d{1,3}`)
-
-func modifyNumbers(parts []string, rootDomain string, resultsChan chan<- string) {
-	numCount := 3
-	subdomainPart := strings.Join(parts, ".")
-	if subdomainPart == "" {
-		return
-	}
-	digits := numRegex.FindAllString(subdomainPart, -1)
-	uniqueDigits := make(map[string]struct{})
-	for _, d := range digits {
-		if _, exists := uniqueDigits[d]; exists {
+// loadSeeds normalizes, validates and de-duplicates raw input lines,
+// preserving order. It returns the usable seeds and how many lines were
+// dropped.
+func loadSeeds(lines []string) (seeds []string, skipped int) {
+	seen := make(map[string]struct{}, len(lines))
+	for _, line := range lines {
+		d := normalizeDomain(line)
+		if d == "" {
+			skipped++
 			continue
 		}
-		uniqueDigits[d] = struct{}{}
-		val, err := strconv.Atoi(d)
-		if err != nil {
+		if _, _, ok := splitDomain(d); !ok {
+			skipped++
 			continue
 		}
-		for i := 1; i <= numCount; i++ {
-			incStr := strconv.Itoa(val + i)
-			resultsChan <- strings.Replace(subdomainPart, d, incStr, 1) + "." + rootDomain
-			if val-i >= 0 {
-				decStr := strconv.Itoa(val - i)
-				resultsChan <- strings.Replace(subdomainPart, d, decStr, 1) + "." + rootDomain
+		if _, dup := seen[d]; dup {
+			continue
+		}
+		seen[d] = struct{}{}
+		seeds = append(seeds, d)
+	}
+	return seeds, skipped
+}
+
+// parseResume splits resume-file lines into seeds (to expand) and exact names
+// (to resolve as-is). Files written by older versions contain only plain lines
+// and are treated as all seeds.
+func parseResume(lines []string) (seeds, exact []string) {
+	var rawSeeds []string
+	seen := make(map[string]struct{})
+	for _, line := range lines {
+		if strings.HasPrefix(line, exactPrefix) {
+			if d := normalizeDomain(line[len(exactPrefix):]); d != "" {
+				if _, dup := seen[d]; !dup {
+					seen[d] = struct{}{}
+					exact = append(exact, d)
+				}
+			}
+			continue
+		}
+		rawSeeds = append(rawSeeds, line)
+	}
+	seeds, _ = loadSeeds(rawSeeds)
+	return seeds, exact
+}
+
+// writeResume writes the resume file atomically so an interrupted save never
+// leaves a truncated file behind.
+func writeResume(path string, seeds, exact []string) error {
+	var b strings.Builder
+	b.WriteString(resumeHeader + "\n")
+	for _, s := range seeds {
+		b.WriteString(s + "\n")
+	}
+	for _, e := range exact {
+		b.WriteString(exactPrefix + e + "\n")
+	}
+	return writeFileAtomic(path, b.String())
+}
+
+func writeFileAtomic(path, content string) error {
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".dns-helix-*.tmp")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name()) // no-op after a successful rename
+	if _, err := tmp.WriteString(content); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if info, err := os.Stat(path); err == nil {
+		_ = os.Chmod(tmp.Name(), info.Mode().Perm())
+	} else {
+		_ = os.Chmod(tmp.Name(), 0o644)
+	}
+	return os.Rename(tmp.Name(), path)
+}
+
+// ---------------------------------------------------------------------------
+// Permutation generation
+// ---------------------------------------------------------------------------
+
+// generate emits every permutation of one seed. emit returns false when the
+// scan is shutting down, at which point generation stops immediately; the
+// return value reports whether generation ran to completion.
+//
+// Strategies:
+//  1. insert each word as a new label at every position   dev.api / api.dev
+//  2. swap the leftmost label for each word, and           dev (sibling of api)
+//     dash-join each word with it                          dev-api / api-dev
+//  3. append 1-3 to a leftmost label that has no digits    api1 api2 api3
+//  4. step every number up/down by 1-3, keeping padding    web01 -> web02
+//  5. prefix environment and cloud-region labels           staging.api / us-east-1.api
+func generate(parts []string, root string, words []string, emit func(string) bool) bool {
+	send := func(sub string) bool {
+		name := root
+		if sub != "" {
+			name = sub + "." + root
+		}
+		if !validName(name) {
+			return true // skip, keep going
+		}
+		return emit(name)
+	}
+	n := len(parts)
+	sub := strings.Join(parts, ".")
+
+	// 1. Word insertion.
+	if n+strings.Count(root, ".") <= maxLabels {
+		labels := make([]string, n+1)
+		for _, w := range words {
+			for i := 0; i <= n; i++ {
+				copy(labels, parts[:i])
+				labels[i] = w
+				copy(labels[i+1:], parts[i:])
+				if !send(strings.Join(labels, ".")) {
+					return false
+				}
 			}
 		}
 	}
+
+	if n > 0 {
+		first := parts[0]
+		rest := ""
+		if n > 1 {
+			rest = "." + strings.Join(parts[1:], ".")
+		}
+
+		// 2. Sibling substitution and dash joins on the leftmost label. Seeds
+		// that share a parent zone produce the same siblings, which the workers'
+		// de-duplication collapses into one lookup each.
+		for _, w := range words {
+			if w == first {
+				continue
+			}
+			if !send(w+rest) || !send(w+"-"+first+rest) || !send(first+"-"+w+rest) {
+				return false
+			}
+		}
+
+		// 3. Numeric suffix on a label that has none.
+		if !strings.ContainsAny(first, "0123456789") {
+			for i := 1; i <= 3; i++ {
+				if !send(first + strconv.Itoa(i) + rest) {
+					return false
+				}
+			}
+		}
+
+		// 4. Number stepping, editing each number in place.
+		for _, loc := range numRegex.FindAllStringIndex(sub, -1) {
+			d := sub[loc[0]:loc[1]]
+			val, err := strconv.Atoi(d)
+			if err != nil {
+				continue
+			}
+			for delta := -3; delta <= 3; delta++ {
+				if delta == 0 || val+delta < 0 {
+					continue
+				}
+				num := strconv.Itoa(val + delta)
+				if len(num) < len(d) {
+					num = strings.Repeat("0", len(d)-len(num)) + num
+				}
+				if !send(sub[:loc[0]] + num + sub[loc[1]:]) {
+					return false
+				}
+			}
+		}
+	}
+
+	// 5. Environment and region prefixes.
+	for _, list := range [][]string{environments, regions} {
+		for _, p := range list {
+			label := p
+			if sub != "" {
+				label = p + "." + sub
+			}
+			if !send(label) {
+				return false
+			}
+		}
+	}
+	return true
 }
 
-func environmentPrefix(parts []string, rootDomain string, resultsChan chan<- string) {
-	environments := []string{"dev", "staging", "uat", "prod", "test", "qa"}
-	for _, env := range environments {
-		newParts := append([]string{env}, parts...)
-		resultsChan <- strings.Join(newParts, ".") + "." + rootDomain
-	}
-}
-
-func regionPrefixes(parts []string, rootDomain string, resultsChan chan<- string) {
-	regions := []string{"us-east-1", "us-west-2", "eu-west-1", "eu-central-1", "ap-southeast-1"}
-	for _, region := range regions {
-		newParts := append([]string{region}, parts...)
-		resultsChan <- strings.Join(newParts, ".") + "." + rootDomain
-	}
-}
+// ---------------------------------------------------------------------------
+// Resolution
+// ---------------------------------------------------------------------------
 
 // newResolver builds a single resolver that picks a fresh random upstream on
 // every dial. Reusing one resolver per worker (instead of allocating one per
-// query) avoids a large amount of per-lookup garbage while still spreading load
-// across the resolver pool and giving each retry a different upstream.
+// query) avoids per-lookup garbage while still spreading load across the pool
+// and giving each retry a different upstream.
 func newResolver(resolvers []string, dialTimeout time.Duration) *net.Resolver {
 	return &net.Resolver{
 		PreferGo: true,
-		Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
-			resolverAddr := resolvers[rand.Intn(len(resolvers))]
+		Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
 			d := net.Dialer{Timeout: dialTimeout}
-			return d.DialContext(ctx, "udp", resolverAddr)
+			// Honour the network Go asks for so truncated answers can fall
+			// back to TCP instead of being forced onto UDP.
+			return d.DialContext(ctx, network, resolvers[rand.Intn(len(resolvers))])
 		},
 	}
 }
 
-// resolves reports whether domain answers, retrying a few times so a single
-// slow or flaky upstream doesn't produce a false negative. Each attempt dials a
-// new random resolver (see newResolver).
-func resolves(resolver *net.Resolver, domain string, attempts int, queryTimeout time.Duration) bool {
-	for attempt := 0; attempt < attempts; attempt++ {
-		ctx, cancel := context.WithTimeout(context.Background(), queryTimeout)
-		_, err := resolver.LookupHost(ctx, domain)
-		cancel()
-		if err == nil {
-			return true
+type outcome int
+
+const (
+	notFound outcome = iota
+	found
+	cancelled
+)
+
+// lookup resolves name's A records. The name is queried fully qualified so the
+// system resolver's search domains are never appended (which would cost extra
+// queries per miss and can produce false positives). Transient failures are
+// retried against a fresh upstream; a definitive NXDOMAIN is final.
+func lookup(ctx context.Context, r *net.Resolver, name string, attempts int, timeout time.Duration) ([]string, outcome) {
+	fqdn := name + "."
+	for a := 0; a < attempts; a++ {
+		if ctx.Err() != nil {
+			return nil, cancelled
 		}
-		// Only a genuinely transient failure is worth another upstream; NXDOMAIN
-		// and similar definitive answers are final.
-		if dnsErr, ok := err.(*net.DNSError); ok && !dnsErr.IsTemporary && !dnsErr.IsTimeout {
+		qctx, cancel := context.WithTimeout(ctx, timeout)
+		ips, err := r.LookupIP(qctx, "ip4", fqdn)
+		cancel()
+		if err == nil && len(ips) > 0 {
+			out := make([]string, len(ips))
+			for i, ip := range ips {
+				out[i] = ip.String()
+			}
+			return out, found
+		}
+		if ctx.Err() != nil {
+			return nil, cancelled
+		}
+		var dnsErr *net.DNSError
+		if errors.As(err, &dnsErr) && !dnsErr.IsTemporary && !dnsErr.IsTimeout {
+			return nil, notFound
+		}
+	}
+	return nil, notFound
+}
+
+// wildcardFilter recognises answers that only exist because a parent zone has
+// a wildcard record. For each parent it looks up a few random names once,
+// remembers the addresses the wildcard hands out, and treats any candidate
+// whose addresses are all from that set as wildcard noise.
+type wildcardFilter struct {
+	attempts int
+	timeout  time.Duration
+	cache    sync.Map // parent zone -> *wildcardEntry
+}
+
+type wildcardEntry struct {
+	once sync.Once
+	ips  map[string]struct{}
+}
+
+func (w *wildcardFilter) matches(ctx context.Context, r *net.Resolver, name string, ips []string) bool {
+	dot := strings.IndexByte(name, '.')
+	if dot < 0 || len(ips) == 0 {
+		return false
+	}
+	parent := name[dot+1:]
+	// Never probe a public suffix ("com", "co.uk"): it's outside the target.
+	if _, err := publicsuffix.EffectiveTLDPlusOne(parent); err != nil {
+		return false
+	}
+	v, _ := w.cache.LoadOrStore(parent, &wildcardEntry{})
+	entry := v.(*wildcardEntry)
+	entry.once.Do(func() { entry.ips = w.probe(ctx, r, parent) })
+	if len(entry.ips) == 0 {
+		return false
+	}
+	for _, ip := range ips {
+		if _, ok := entry.ips[ip]; !ok {
 			return false
 		}
 	}
-	return false
+	return true
 }
 
-func saveResumeFile(fileName string, remaining []string, workChan <-chan string) {
-	log.Printf("Saving remaining work to %s...", fileName)
-	seen := make(map[string]struct{})
-	remainingWork := make([]string, 0, len(remaining))
-	add := func(domain string) {
-		if domain == "" {
-			return
+func (w *wildcardFilter) probe(ctx context.Context, r *net.Resolver, parent string) map[string]struct{} {
+	set := make(map[string]struct{})
+	for i := 0; i < wildcardProbes; i++ {
+		ips, res := lookup(ctx, r, randomLabel()+"."+parent, w.attempts, w.timeout)
+		if res == found {
+			for _, ip := range ips {
+				set[ip] = struct{}{}
+			}
 		}
-		if _, dup := seen[domain]; dup {
-			return
-		}
-		if _, attempted := attemptedDomains.Load(domain); attempted {
-			return
-		}
-		seen[domain] = struct{}{}
-		remainingWork = append(remainingWork, domain)
 	}
-	// Un-started seeds regenerate their full permutation set on resume.
-	for _, d := range remaining {
-		add(d)
-	}
-	// Plus any already-generated permutations still buffered in the pipeline.
-	for domain := range workChan {
-		add(domain)
-	}
-	if len(remainingWork) == 0 {
-		log.Println("No remaining work to save.")
-		return
-	}
-	file, err := os.Create(fileName)
-	if err != nil {
-		log.Printf("❌ Could not create resume file: %v", err)
-		return
-	}
-	defer file.Close()
-	writer := bufio.NewWriter(file)
-	for _, domain := range remainingWork {
-		fmt.Fprintln(writer, domain)
-	}
-	writer.Flush()
-	log.Printf("✅ Saved %d domains to resume file.", len(remainingWork))
+	return set
 }
+
+func randomLabel() string {
+	const chars = "abcdefghijklmnopqrstuvwxyz0123456789"
+	b := make([]byte, 16)
+	for i := range b {
+		b[i] = chars[rand.Intn(len(chars))]
+	}
+	return string(b)
+}
+
+// pacer is a global query-rate limiter. Unlike a shared time.Ticker it never
+// drops ticks while workers are busy, so the configured rate is actually
+// reached, and it does not burst after an idle period.
+type pacer struct {
+	mu       sync.Mutex
+	next     time.Time
+	interval time.Duration
+}
+
+// newPacer returns nil (unlimited) for a non-positive rate or one too high to
+// express as a non-zero interval.
+func newPacer(perSecond int) *pacer {
+	if perSecond <= 0 {
+		return nil
+	}
+	interval := time.Second / time.Duration(perSecond)
+	if interval <= 0 {
+		return nil
+	}
+	return &pacer{interval: interval}
+}
+
+// wait blocks until the caller may send its next query. It returns false if
+// ctx is cancelled first.
+func (p *pacer) wait(ctx context.Context) bool {
+	if p == nil {
+		return ctx.Err() == nil
+	}
+	p.mu.Lock()
+	now := time.Now()
+	if p.next.Before(now) {
+		p.next = now
+	}
+	at := p.next
+	p.next = p.next.Add(p.interval)
+	p.mu.Unlock()
+
+	d := time.Until(at)
+	if d <= 0 {
+		return ctx.Err() == nil
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-t.C:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
+func isTerminal(f *os.File) bool {
+	info, err := f.Stat()
+	return err == nil && info.Mode()&os.ModeCharDevice != 0
+}
+
+// ---------------------------------------------------------------------------
+// main
+// ---------------------------------------------------------------------------
 
 func main() {
 	subdomainsFile := flag.String("s", "", "Path to the subdomains file (optional, reads from stdin).")
@@ -257,7 +549,8 @@ func main() {
 	rateLimit := flag.Int("l", 1000, "Max queries per second to send (0 = unlimited).")
 	retries := flag.Int("retries", 2, "Resolution attempts per domain before giving up (min 1).")
 	preValidate := flag.Bool("pre-validate", false, "Pre-validate that base domains are resolvable before generating permutations.")
-	resumeFile := flag.String("resume", "", "Path to a resume file to continue a previous scan.")
+	keepWildcards := flag.Bool("keep-wildcards", false, "Keep names that only resolve because of a wildcard DNS record.")
+	resumeFile := flag.String("resume", "", "Resume file: continues from it if it exists, and saves progress to it on Ctrl+C.")
 	versionFlag := flag.Bool("version", false, "Print version and exit.")
 	flag.Parse()
 
@@ -267,8 +560,9 @@ func main() {
 		return
 	}
 
-	fmt.Println(banner)
-	fmt.Printf("%78s\n\n", colorCyan+"by CypherNova"+colorReset)
+	// Everything human-facing goes to stderr so stdout stays clean for piping.
+	fmt.Fprintln(os.Stderr, banner)
+	fmt.Fprintf(os.Stderr, "%78s\n\n", colorCyan+"by CypherNova"+colorReset)
 
 	// Track which flags the user explicitly set so a missing default file can
 	// silently fall back to the embedded list, while an explicit -w/-r path that
@@ -289,61 +583,83 @@ func main() {
 
 	log.Println("🚀 Starting DNS-Helix...")
 
-	var baseSubdomains []string
-	var err error
-	isResuming := *resumeFile != ""
+	// --- Load the work: either a resume file, or fresh seeds. ---
+	var seeds, exact []string
+	isResuming := false
+	if *resumeFile != "" {
+		if _, err := os.Stat(*resumeFile); err == nil {
+			isResuming = true
+		} else {
+			log.Printf("Resume file %s not found; starting a fresh scan (progress is saved there on Ctrl+C).", *resumeFile)
+		}
+	}
+
 	if isResuming {
-		log.Printf("Resuming scan from %s", *resumeFile)
-		baseSubdomains, err = readLines(*resumeFile)
+		lines, err := readLines(*resumeFile)
 		if err != nil {
 			log.Fatalf("❌ Could not read resume file: %v", err)
 		}
+		seeds, exact = parseResume(lines)
+		log.Printf("Resuming scan from %s: %d seeds to expand, %d names to resolve.", *resumeFile, len(seeds), len(exact))
+		if len(seeds)+len(exact) == 0 {
+			log.Println("Nothing left to resume. Removing the resume file.")
+			_ = os.Remove(*resumeFile)
+			return
+		}
 	} else {
+		var lines []string
+		var err error
 		if *subdomainsFile != "" {
-			baseSubdomains, err = readLines(*subdomainsFile)
+			lines, err = readLines(*subdomainsFile)
 			if err != nil {
 				log.Fatalf("❌ Could not read subdomains file: %v", err)
 			}
-		} else {
-			stat, _ := os.Stdin.Stat()
-			if (stat.Mode() & os.ModeCharDevice) == 0 {
-				log.Println("📖 Reading base subdomains from stdin...")
-				scanner := bufio.NewScanner(os.Stdin)
-				for scanner.Scan() {
-					line := strings.TrimSpace(scanner.Text())
-					if line != "" {
-						baseSubdomains = append(baseSubdomains, line)
-					}
-				}
-				if err := scanner.Err(); err != nil {
-					log.Fatalf("❌ Could not read from stdin: %v", err)
-				}
-			} else {
-				log.Fatalf("❌ No subdomains provided. Use -s or -resume, or pipe input.")
+		} else if !isTerminal(os.Stdin) {
+			log.Println("📖 Reading base subdomains from stdin...")
+			data, err := io.ReadAll(os.Stdin)
+			if err != nil {
+				log.Fatalf("❌ Could not read from stdin: %v", err)
 			}
+			lines = parseLines(string(data))
+		} else {
+			log.Fatalf("❌ No subdomains provided. Use -s or -resume, or pipe input.")
 		}
+		var skipped int
+		seeds, skipped = loadSeeds(lines)
+		if skipped > 0 {
+			log.Printf("⚠️  Skipped %d input lines that aren't usable hostnames (IPs, bare TLDs, malformed).", skipped)
+		}
+		if len(seeds) == 0 {
+			log.Fatalf("❌ No base domains to process.")
+		}
+		log.Printf("Loaded %d domains to process.", len(seeds))
 	}
-	initialCount := len(baseSubdomains)
-	if initialCount == 0 {
-		log.Fatalf("❌ No base domains to process.")
-	}
-	log.Printf("Loaded %d domains to process.", initialCount)
 
 	// The wordlist drives permutation generation, which runs for both fresh and
 	// resumed scans, so it is always loaded. If the on-disk file is missing we
 	// fall back to the built-in list (unless the user explicitly pointed -w at a
 	// path); a genuinely empty wordlist is non-fatal because the number and
 	// prefix mutations still generate useful candidates.
-	words, err := readLines(*wordlistFile)
+	rawWords, err := readLines(*wordlistFile)
 	if err != nil {
 		if !flagSet["w"] {
-			words = parseLines(embeddedWords)
-			log.Printf("Loaded %d words from built-in wordlist.", len(words))
+			rawWords = parseLines(embeddedWords)
+			log.Printf("Loaded %d words from built-in wordlist.", len(rawWords))
 		} else {
 			log.Printf("⚠️  Could not read wordlist file (%v); continuing with number/prefix mutations only.", err)
 		}
 	} else {
-		log.Printf("Loaded %d words from wordlist.", len(words))
+		log.Printf("Loaded %d words from wordlist.", len(rawWords))
+	}
+	words := make([]string, 0, len(rawWords))
+	seenWords := make(map[string]struct{}, len(rawWords))
+	for _, w := range rawWords {
+		w = strings.ToLower(w)
+		if _, dup := seenWords[w]; dup || !validName(w) || strings.Contains(w, ".") {
+			continue
+		}
+		seenWords[w] = struct{}{}
+		words = append(words, w)
 	}
 
 	resolvers, err := readLines(*resolversFile)
@@ -356,8 +672,8 @@ func main() {
 		}
 	}
 	for i, r := range resolvers {
-		if !strings.Contains(r, ":") {
-			resolvers[i] = r + ":53"
+		if _, _, err := net.SplitHostPort(r); err != nil {
+			resolvers[i] = net.JoinHostPort(strings.Trim(r, "[]"), "53")
 		}
 	}
 	if len(resolvers) == 0 {
@@ -370,48 +686,50 @@ func main() {
 
 	if *preValidate && !isResuming {
 		log.Println("🔍 Pre-validation enabled. Checking base domains first...")
-
-		validationJobs := make(chan string, *threads)
-		validatedChan := make(chan string, *threads)
-		var validationWg sync.WaitGroup
-
-		var collectorWg sync.WaitGroup
-		var validatedSubdomains []string
-		collectorWg.Add(1)
-		go func() {
-			defer collectorWg.Done()
-			for domain := range validatedChan {
-				validatedSubdomains = append(validatedSubdomains, domain)
-			}
-		}()
-
+		jobs := make(chan string)
+		var mu sync.Mutex
+		live := make(map[string]struct{}, len(seeds))
+		var wg sync.WaitGroup
 		for i := 0; i < *threads; i++ {
-			validationWg.Add(1)
+			wg.Add(1)
 			go func() {
-				defer validationWg.Done()
-				resolver := newResolver(resolvers, dialTimeout)
-				for domain := range validationJobs {
-					if resolves(resolver, domain, *retries, queryTimeout) {
-						validatedChan <- domain
+				defer wg.Done()
+				r := newResolver(resolvers, dialTimeout)
+				for d := range jobs {
+					if _, res := lookup(context.Background(), r, d, *retries, queryTimeout); res == found {
+						mu.Lock()
+						live[d] = struct{}{}
+						mu.Unlock()
 					}
 				}
 			}()
 		}
-
-		for _, domain := range baseSubdomains {
-			validationJobs <- domain
+		for _, d := range seeds {
+			jobs <- d
 		}
-		close(validationJobs)
+		close(jobs)
+		wg.Wait()
 
-		validationWg.Wait()
-		close(validatedChan)
-		collectorWg.Wait()
-
-		baseSubdomains = validatedSubdomains
-		log.Printf("✅ Pre-validation complete. %d of %d base domains are valid.", len(baseSubdomains), initialCount)
-		if len(baseSubdomains) == 0 {
+		valid := seeds[:0]
+		for _, d := range seeds {
+			if _, ok := live[d]; ok {
+				valid = append(valid, d)
+			}
+		}
+		log.Printf("✅ Pre-validation complete. %d of %d base domains are valid.", len(valid), len(seeds))
+		seeds = valid
+		if len(seeds) == 0 {
 			log.Println("No valid base domains to process. Exiting.")
 			return
+		}
+	}
+
+	// Seeds of a fresh run are names the user already found, so they are never
+	// discarded as wildcard noise even if they share the wildcard's address.
+	trusted := make(map[string]struct{})
+	if !isResuming {
+		for _, d := range seeds {
+			trusted[d] = struct{}{}
 		}
 	}
 
@@ -420,23 +738,35 @@ func main() {
 
 	workChan := make(chan string, *threads*4)
 	resolvedChan := make(chan string, *threads*4)
-	var generatorWg, resolverWg, collectorWg sync.WaitGroup
-	var generatedCount, attemptedCount, resolvedCount atomic.Int64
-	// seedCursor is the index of the next un-started seed; on interrupt,
-	// baseSubdomains[seedCursor:] is everything whose permutations were never
-	// (fully) generated and must be preserved for --resume.
-	var seedCursor atomic.Int64
+	var resolverWg, collectorWg sync.WaitGroup
+	var generatedCount, attemptedCount, resolvedCount, wildcardCount atomic.Int64
 
-	// Optional global rate limiter. A zero/omitted rate means unlimited.
-	var rateChan <-chan time.Time
-	var rateLimiter *time.Ticker
-	if *rateLimit > 0 {
-		interval := time.Second / time.Duration(*rateLimit)
-		if interval <= 0 {
-			interval = time.Nanosecond
-		}
-		rateLimiter = time.NewTicker(interval)
-		rateChan = rateLimiter.C
+	// attempted tracks every name a worker has picked up so the same name is
+	// never looked up twice, even when different strategies overlap.
+	var attempted sync.Map
+
+	// Cursors into seeds/exact: on interrupt, everything from the cursor on was
+	// never (fully) dispatched and must be preserved for -resume.
+	var seedCursor, exactCursor atomic.Int64
+
+	// Names that were in flight when the scan was interrupted.
+	var inflightMu sync.Mutex
+	var inflight []string
+	keepInflight := func(d string) {
+		inflightMu.Lock()
+		inflight = append(inflight, d)
+		inflightMu.Unlock()
+	}
+
+	pace := newPacer(*rateLimit)
+	wildcards := &wildcardFilter{attempts: *retries, timeout: queryTimeout}
+
+	// When stdout is piped, stream each new find so dns-helix can feed the
+	// next tool directly (e.g. `... | dns-helix | httpx`).
+	streamOut := !isTerminal(os.Stdout)
+	var stdout *bufio.Writer
+	if streamOut {
+		stdout = bufio.NewWriter(os.Stdout)
 	}
 
 	collectorWg.Add(1)
@@ -444,9 +774,14 @@ func main() {
 	go func() {
 		defer collectorWg.Done()
 		for domain := range resolvedChan {
-			if _, exists := foundSubdomains[domain]; !exists {
-				foundSubdomains[domain] = struct{}{}
-				resolvedCount.Add(1)
+			if _, exists := foundSubdomains[domain]; exists {
+				continue
+			}
+			foundSubdomains[domain] = struct{}{}
+			resolvedCount.Add(1)
+			if streamOut {
+				fmt.Fprintln(stdout, domain)
+				stdout.Flush()
 			}
 		}
 	}()
@@ -455,85 +790,78 @@ func main() {
 	for i := 0; i < *threads; i++ {
 		go func() {
 			defer resolverWg.Done()
-			resolver := newResolver(resolvers, dialTimeout)
+			r := newResolver(resolvers, dialTimeout)
 			for {
+				var domain string
+				var ok bool
 				select {
-				case domain, ok := <-workChan:
+				case domain, ok = <-workChan:
 					if !ok {
 						return
 					}
-					// Skip anything already attempted so overlapping mutations
-					// never cost a second network round-trip.
-					if _, loaded := attemptedDomains.LoadOrStore(domain, true); loaded {
-						continue
-					}
-					attemptedCount.Add(1)
-					if rateChan != nil {
-						select {
-						case <-rateChan:
-						case <-shutdownCtx.Done():
-							return
-						}
-					}
-					if resolves(resolver, domain, *retries, queryTimeout) {
-						select {
-						case resolvedChan <- domain:
-						case <-shutdownCtx.Done():
-							return
-						}
-					}
 				case <-shutdownCtx.Done():
 					return
+				}
+				if _, loaded := attempted.LoadOrStore(domain, struct{}{}); loaded {
+					continue
+				}
+				if !pace.wait(shutdownCtx) {
+					keepInflight(domain)
+					return
+				}
+				attemptedCount.Add(1)
+				ips, res := lookup(shutdownCtx, r, domain, *retries, queryTimeout)
+				switch res {
+				case cancelled:
+					keepInflight(domain)
+					return
+				case found:
+					if _, isSeed := trusted[domain]; !isSeed && !*keepWildcards &&
+						wildcards.matches(shutdownCtx, r, domain, ips) {
+						wildcardCount.Add(1)
+						continue
+					}
+					// The collector drains until resolvedChan is closed after
+					// all workers exit, so this send can't block forever and a
+					// find is never lost to a shutdown race.
+					resolvedChan <- domain
 				}
 			}
 		}()
 	}
 
-	generatorWg.Add(1)
 	go func() {
-		defer generatorWg.Done()
-		for idx, domain := range baseSubdomains {
-			seedCursor.Store(int64(idx))
+		defer close(workChan)
+		emit := func(name string) bool {
 			select {
-			case workChan <- domain:
+			case workChan <- name:
 				generatedCount.Add(1)
+				return true
 			case <-shutdownCtx.Done():
-				return
+				return false
 			}
-
-			parts, rootDomain := partiateDomain(domain)
-			if rootDomain == "" {
-				continue
-			}
-
-			var permWg sync.WaitGroup
-			permChan := make(chan string, 2000)
-			permWg.Add(1)
-			go func() {
-				defer permWg.Done()
-				for p := range permChan {
-					select {
-					case workChan <- p:
-						generatedCount.Add(1)
-					case <-shutdownCtx.Done():
-						// Keep draining permChan so the producers below don't
-						// block; the work is dropped because we're shutting down.
-					}
-				}
-			}()
-			insertWordEveryIndex(parts, rootDomain, words, permChan)
-			modifyNumbers(parts, rootDomain, permChan)
-			environmentPrefix(parts, rootDomain, permChan)
-			regionPrefixes(parts, rootDomain, permChan)
-			close(permChan)
-			permWg.Wait()
-
-			if shutdownCtx.Err() != nil {
+		}
+		for i, name := range exact {
+			exactCursor.Store(int64(i))
+			if !emit(name) {
 				return
 			}
 		}
-		// All seeds fully dispatched.
-		seedCursor.Store(int64(len(baseSubdomains)))
+		exactCursor.Store(int64(len(exact)))
+		for i, seed := range seeds {
+			seedCursor.Store(int64(i))
+			if !emit(seed) {
+				return
+			}
+			parts, root, ok := splitDomain(seed)
+			if !ok {
+				continue
+			}
+			if !generate(parts, root, words, emit) {
+				return
+			}
+		}
+		seedCursor.Store(int64(len(seeds)))
 	}()
 
 	log.Println("🔥 Processing domains...")
@@ -542,10 +870,7 @@ func main() {
 	signal.Notify(sigs, syscall.SIGINT, syscall.SIGTERM)
 	ticker := time.NewTicker(1 * time.Second)
 	defer ticker.Stop()
-	go func() {
-		generatorWg.Wait()
-		close(workChan)
-	}()
+	showProgress := isTerminal(os.Stderr)
 	done := make(chan struct{})
 	go func() {
 		resolverWg.Wait()
@@ -553,82 +878,128 @@ func main() {
 	}()
 
 	interrupted := false
-	running := true
-	for running {
+	for running := true; running; {
 		select {
 		case <-done:
 			running = false
-			fmt.Println()
 		case <-sigs:
 			interrupted = true
 			running = false
 			cancelShutdown()
-			fmt.Println()
-			log.Println("⚠️  Ctrl+C detected. Shutting down...")
+			if showProgress {
+				fmt.Fprintln(os.Stderr)
+			}
+			log.Println("⚠️  Ctrl+C detected. Shutting down (press again to quit immediately)...")
+			go func() {
+				<-sigs
+				fmt.Fprintln(os.Stderr)
+				log.Println("Forced exit; progress was not saved.")
+				os.Exit(130)
+			}()
 		case <-ticker.C:
+			if !showProgress {
+				continue
+			}
 			elapsed := time.Since(startTime).Seconds()
 			var qps float64
 			if elapsed > 0 {
 				qps = float64(attemptedCount.Load()) / elapsed
 			}
-			fmt.Printf("\r💡 Generated: %-8d | Attempted: %-8d | Resolved: %-5d | %.0f q/s   ",
-				generatedCount.Load(), attemptedCount.Load(), resolvedCount.Load(), qps)
+			fmt.Fprintf(os.Stderr, "\r💡 Generated: %-8d | Attempted: %-8d | Resolved: %-5d | Wildcard: %-5d | %.0f q/s   ",
+				generatedCount.Load(), attemptedCount.Load(), resolvedCount.Load(), wildcardCount.Load(), qps)
 		}
+	}
+	if showProgress && !interrupted {
+		fmt.Fprintln(os.Stderr)
 	}
 
 	resolverWg.Wait()
-
 	close(resolvedChan)
 	collectorWg.Wait()
-	if rateLimiter != nil {
-		rateLimiter.Stop()
+
+	if wc := wildcardCount.Load(); wc > 0 {
+		log.Printf("🃏 Discarded %d names that only resolved through wildcard DNS (use -keep-wildcards to keep them).", wc)
 	}
 
 	if interrupted {
-		// Everything from the cursor onward is a seed whose permutations were
-		// never (fully) generated, so it must be preserved for --resume.
-		var remaining []string
-		if cursor := int(seedCursor.Load()); cursor < len(baseSubdomains) {
-			remaining = baseSubdomains[cursor:]
+		resumePath := *resumeFile
+		if resumePath == "" {
+			resumePath = fmt.Sprintf("resume-%s.log", time.Now().Format("20060102-150405"))
 		}
-		resumeFileName := fmt.Sprintf("resume-%s.log", time.Now().Format("20060102-150405"))
-		saveResumeFile(resumeFileName, remaining, workChan)
-	}
-
-	finalMap := make(map[string]struct{})
-	if _, err := os.Stat(*outputFile); err == nil {
-		existingDomains, err := readLines(*outputFile)
-		if err == nil {
-			log.Printf("📖 Found existing output file. Merging %d domains.", len(existingDomains))
-			for _, d := range existingDomains {
-				finalMap[d] = struct{}{}
+		// Seeds from the cursor on are re-expanded in full (including the one
+		// that was mid-generation). Already-generated names that never got a
+		// lookup are kept as exact names so they aren't expanded a second time.
+		var remSeeds, remExact []string
+		if c := int(seedCursor.Load()); c < len(seeds) {
+			remSeeds = seeds[c:]
+		}
+		seen := make(map[string]struct{})
+		for _, s := range remSeeds {
+			seen[s] = struct{}{}
+		}
+		addExact := func(d string) {
+			if _, dup := seen[d]; dup {
+				return
+			}
+			if _, done := attempted.Load(d); done {
+				return
+			}
+			seen[d] = struct{}{}
+			remExact = append(remExact, d)
+		}
+		for _, d := range inflight {
+			seen[d] = struct{}{}
+			remExact = append(remExact, d)
+		}
+		if c := int(exactCursor.Load()); c < len(exact) {
+			for _, d := range exact[c:] {
+				addExact(d)
 			}
 		}
+		for d := range workChan {
+			addExact(d)
+		}
+
+		if len(remSeeds)+len(remExact) == 0 {
+			log.Println("No remaining work to save.")
+			if isResuming {
+				_ = os.Remove(*resumeFile)
+			}
+		} else if err := writeResume(resumePath, remSeeds, remExact); err != nil {
+			log.Printf("❌ Could not write resume file: %v", err)
+		} else {
+			log.Printf("✅ Saved %d seeds and %d pending names to %s.", len(remSeeds), len(remExact), resumePath)
+			log.Printf("   Continue with: dns-helix -resume %s", resumePath)
+		}
+	} else if isResuming {
+		_ = os.Remove(*resumeFile)
+		log.Printf("Scan finished; removed resume file %s.", *resumeFile)
 	}
-	if !isResuming {
-		for _, d := range baseSubdomains {
+
+	// anew-style output: merge with whatever the output file already holds.
+	finalMap := make(map[string]struct{}, len(foundSubdomains))
+	if existing, err := readLines(*outputFile); err == nil {
+		log.Printf("📖 Found existing output file. Merging %d domains.", len(existing))
+		for _, d := range existing {
 			finalMap[d] = struct{}{}
 		}
 	}
 	for d := range foundSubdomains {
 		finalMap[d] = struct{}{}
 	}
-	var finalDomains []string
+	finalDomains := make([]string, 0, len(finalMap))
 	for d := range finalMap {
 		finalDomains = append(finalDomains, d)
 	}
 	sort.Strings(finalDomains)
 
-	log.Printf("✨ Found a total of %d unique subdomains.", len(finalDomains))
-	file, err := os.Create(*outputFile)
-	if err != nil {
-		log.Fatalf("❌ Could not create output file: %v", err)
-	}
-	defer file.Close()
-	writer := bufio.NewWriter(file)
+	var out strings.Builder
 	for _, d := range finalDomains {
-		fmt.Fprintln(writer, d)
+		out.WriteString(d + "\n")
 	}
-	writer.Flush()
+	if err := writeFileAtomic(*outputFile, out.String()); err != nil {
+		log.Fatalf("❌ Could not write output file: %v", err)
+	}
+	log.Printf("✨ %d resolved this run, %d unique in total.", len(foundSubdomains), len(finalDomains))
 	log.Printf("🎉 Success! All unique results saved to %s", *outputFile)
 }

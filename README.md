@@ -4,7 +4,7 @@ Guesses subdomain names that probably exist, then checks which ones really do.
 
 ![license](https://img.shields.io/badge/license-MIT-blue?style=flat-square)
 ![go](https://img.shields.io/badge/go-1.24%2B-00ADD8?style=flat-square)
-![release](https://img.shields.io/badge/release-v1.0.2-brightgreen?style=flat-square)
+![release](https://img.shields.io/badge/release-v1.1.0-brightgreen?style=flat-square)
 
 ## What it does
 
@@ -18,7 +18,8 @@ The interesting hosts are often the ones nobody published. If a company runs
 because someone needed a second one and followed the same naming habit.
 
 DNS-Helix builds those names and tests them. Give it the subdomains you already
-know and it generates variations — inserting words, changing numbers, adding
+know and it generates variations — swapping and inserting words, dash-joining
+them (`api-dev`, `dev-api`), stepping numbers (`web01` → `web02`), adding
 environment and region prefixes — then resolves the whole set at speed to see
 which ones answer.
 
@@ -34,7 +35,11 @@ what you found; it gives you back the neighbours.
   directory with no extra files.
 - **Resumable.** Interrupt a long run and it picks up where it stopped instead
   of starting over.
-- **Doesn't waste queries.** Overlapping permutations are looked up once.
+- **Filters wildcard DNS.** Names that only answer because of a `*.` record are
+  detected and dropped, so a wildcard zone doesn't bury the real hosts.
+- **Doesn't waste queries.** Overlapping permutations are looked up once, as a
+  single A query, without your system's search domains tacked on.
+- **Pipes both ways.** Seeds in on stdin, new finds out on stdout.
 - **Retries before giving up**, so one flaky resolver doesn't turn a live host
   into a false negative.
 
@@ -62,7 +67,15 @@ Pipe in the subdomains you already have:
 cat subdomains.txt | dns-helix
 ```
 
-Results land in `resolved_subdomains.txt`.
+Results land in `resolved_subdomains.txt`. When stdout is piped, each new find
+is also streamed out as it resolves:
+
+```bash
+cat subdomains.txt | dns-helix | httpx
+```
+
+Seeds can be messy: URLs, `*.wildcard` entries, `host:port` and mixed case are
+cleaned up, and IPs or bare TLDs are skipped.
 
 **From a file instead of stdin**
 
@@ -92,6 +105,10 @@ dns-helix -s subdomains.txt -resume run.state
 # Ctrl+C, then run the same command again
 ```
 
+The state file is written on Ctrl+C and removed once the scan finishes. Without
+`-resume`, an interrupted scan saves to `resume-<timestamp>.log` and prints the
+command to continue.
+
 **Use your own lists**
 
 ```bash
@@ -110,7 +127,8 @@ dns-helix -s subdomains.txt -w custom_words.txt -r my_resolvers.txt
 | `-l` | `1000` | Max queries per second (`0` = unlimited) |
 | `-retries` | `2` | Attempts per name before calling it dead |
 | `-pre-validate` | off | Check seeds resolve before generating from them |
-| `-resume` | — | Resume file for continuing a scan |
+| `-keep-wildcards` | off | Keep names that only resolve through wildcard DNS |
+| `-resume` | — | Continue from this file if it exists; save to it on Ctrl+C |
 | `-version` | — | Print version and exit |
 
 ## Good to know
@@ -120,9 +138,9 @@ dns-helix -s subdomains.txt -w custom_words.txt -r my_resolvers.txt
 - **Your ISP's resolver will not cope.** The bundled resolver list exists
   because a home router falls over well before 1000 queries per second. Keep it
   unless you have something better.
-- **A name that resolves isn't necessarily a live service.** Wildcard DNS makes
-  everything answer. Probe the results with `httpx` or similar before getting
-  excited.
+- **A name that resolves isn't necessarily a live service.** Wildcard answers
+  are filtered, but a resolving name can still point at nothing useful. Probe
+  the results with `httpx` or similar before getting excited.
 - **This is loud.** Thousands of DNS queries is not a subtle thing to do.
 
 ## Authorised use
