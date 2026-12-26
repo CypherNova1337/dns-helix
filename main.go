@@ -26,7 +26,7 @@ import (
 	"golang.org/x/net/publicsuffix"
 )
 
-const version = "1.1.0"
+const version = "1.2.0"
 
 // Bundled defaults compiled into the binary so a scan works from any directory,
 // even when no words.txt / resolver list is present on disk. An on-disk file
@@ -395,6 +395,16 @@ const (
 // A REFUSED answer usually means "slow down", so it slows the pacer and is
 // retried with backoff without using up the normal attempts.
 func lookup(ctx context.Context, r *net.Resolver, pace *pacer, name string, attempts int, timeout time.Duration) ([]string, outcome) {
+	ips, res := lookupFamily(ctx, r, pace, "ip4", name, attempts, timeout)
+	if res != notFound || !lookupIPv6 {
+		return ips, res
+	}
+	// Asked separately: a combined lookup can report "not found" when the
+	// A query was lost but the AAAA query came back empty.
+	return lookupFamily(ctx, r, pace, "ip6", name, attempts, timeout)
+}
+
+func lookupFamily(ctx context.Context, r *net.Resolver, pace *pacer, family, name string, attempts int, timeout time.Duration) ([]string, outcome) {
 	fqdn := name + "."
 	refused := 0
 	for a := 0; a < attempts; {
@@ -402,7 +412,7 @@ func lookup(ctx context.Context, r *net.Resolver, pace *pacer, name string, atte
 			return nil, cancelled
 		}
 		qctx, cancel := context.WithTimeout(ctx, timeout)
-		ips, err := r.LookupIP(qctx, "ip4", fqdn)
+		ips, err := r.LookupIP(qctx, family, fqdn)
 		cancel()
 		if err == nil && len(ips) > 0 {
 			pace.speedUp()
@@ -436,6 +446,9 @@ func lookup(ctx context.Context, r *net.Resolver, pace *pacer, name string, atte
 }
 
 const refusedRetries = 8
+
+// lookupIPv6 (-6) adds an AAAA lookup for names with no A record.
+var lookupIPv6 = false
 
 func refusedBackoff(n int) time.Duration {
 	d := 50 * time.Millisecond << n
@@ -475,8 +488,16 @@ type wildcardFilter struct {
 
 type wildcardEntry struct {
 	once     sync.Once
+	extend   sync.Once
+	mu       sync.Mutex
 	ips      map[string]struct{}
 	rotating bool
+}
+
+func (e *wildcardEntry) covers(ips []string) (known, empty bool) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return subset(ips, e.ips), len(e.ips) == 0
 }
 
 const (
@@ -497,11 +518,25 @@ func (w *wildcardFilter) matches(ctx context.Context, r *net.Resolver, name stri
 	}
 	v, _ := w.cache.LoadOrStore(parent, &wildcardEntry{})
 	entry := v.(*wildcardEntry)
-	entry.once.Do(func() { entry.ips, entry.rotating = w.probe(ctx, r, parent) })
-	if len(entry.ips) == 0 {
+	entry.once.Do(func() { entry.ips, entry.rotating = w.probe(ctx, r, parent, false) })
+	known, empty := entry.covers(ips)
+	if empty {
 		return false
 	}
-	if subset(ips, entry.ips) {
+	if known {
+		return true
+	}
+	// The first unseen address under a wildcard parent means the first
+	// probes missed part of its pool: probe again until it stops growing.
+	entry.extend.Do(func() {
+		more, _ := w.probe(ctx, r, parent, true)
+		entry.mu.Lock()
+		for ip := range more {
+			entry.ips[ip] = struct{}{}
+		}
+		entry.mu.Unlock()
+	})
+	if known, _ = entry.covers(ips); known {
 		return true
 	}
 	want := sortedKey(ips)
@@ -514,9 +549,8 @@ func (w *wildcardFilter) matches(ctx context.Context, r *net.Resolver, name stri
 	return false
 }
 
-func (w *wildcardFilter) probe(ctx context.Context, r *net.Resolver, parent string) (map[string]struct{}, bool) {
+func (w *wildcardFilter) probe(ctx context.Context, r *net.Resolver, parent string, rotating bool) (map[string]struct{}, bool) {
 	set := make(map[string]struct{})
-	rotating := false
 	quiet := 0
 	for i := 0; i < maxWildcardProbes; i++ {
 		if i >= wildcardProbes && (!rotating || quiet >= stableProbes) {
@@ -718,6 +752,8 @@ func main() {
 	preValidate := flag.Bool("pre-validate", false, "Pre-validate that base domains are resolvable before generating permutations.")
 	keepWildcards := flag.Bool("keep-wildcards", false, "Keep names that only resolve because of a wildcard DNS record.")
 	resumeFile := flag.String("resume", "", "Resume file: continues from it if it exists, and saves progress to it on Ctrl+C.")
+	depth := flag.Int("depth", 1, "Expansion rounds. 2 also permutes the names found in round 1, and so on.")
+	ipv6 := flag.Bool("6", false, "Also look up AAAA records for names without an A record, so IPv6-only hosts are found.")
 	noResolverCheck := flag.Bool("no-resolver-check", false, "Skip the startup check that drops resolvers which answer for names that don't exist.")
 	versionFlag := flag.Bool("version", false, "Print version and exit.")
 	flag.Parse()
@@ -748,6 +784,10 @@ func main() {
 	if *retries < 1 {
 		*retries = 1
 	}
+	if *depth < 1 {
+		*depth = 1
+	}
+	lookupIPv6 = *ipv6
 
 	log.Println("🚀 Starting DNS-Helix...")
 
@@ -930,6 +970,13 @@ func main() {
 	// never (fully) dispatched and must be preserved for -resume.
 	var seedCursor, exactCursor atomic.Int64
 
+	// pending counts names handed to workers and not finished yet, so a
+	// round can wait for its last lookups before expanding what it found.
+	var pending atomic.Int64
+	var roundMu sync.Mutex
+	var roundFinds []string
+	curSeeds := seeds
+
 	// Names that were in flight when the scan was interrupted.
 	var inflightMu sync.Mutex
 	var inflight []string
@@ -982,25 +1029,43 @@ func main() {
 				case <-shutdownCtx.Done():
 					return
 				}
-				if _, loaded := attempted.LoadOrStore(domain, struct{}{}); loaded {
-					continue
-				}
-				attemptedCount.Add(1)
-				ips, res := lookup(shutdownCtx, r, pace, domain, *retries, queryTimeout)
-				switch res {
-				case cancelled:
-					keepInflight(domain)
-					return
-				case found:
-					if _, isSeed := trusted[domain]; !isSeed && !*keepWildcards &&
-						wildcards.matches(shutdownCtx, r, domain, ips) {
-						wildcardCount.Add(1)
-						continue
+				stop := func() bool {
+					defer pending.Add(-1)
+					if _, loaded := attempted.LoadOrStore(domain, struct{}{}); loaded {
+						return false
 					}
-					// The collector drains until resolvedChan is closed after
-					// all workers exit, so this send can't block forever and a
-					// find is never lost to a shutdown race.
-					resolvedChan <- domain
+					attemptedCount.Add(1)
+					ips, res := lookup(shutdownCtx, r, pace, domain, *retries, queryTimeout)
+					switch res {
+					case cancelled:
+						keepInflight(domain)
+						return true
+					case found:
+						if _, isSeed := trusted[domain]; !isSeed && !*keepWildcards {
+							wild := wildcards.matches(shutdownCtx, r, domain, ips)
+							if shutdownCtx.Err() != nil {
+								// Shutdown cut the wildcard check short, so the
+								// verdict can't be trusted: decide on resume.
+								keepInflight(domain)
+								return true
+							}
+							if wild {
+								wildcardCount.Add(1)
+								return false
+							}
+						}
+						roundMu.Lock()
+						roundFinds = append(roundFinds, domain)
+						roundMu.Unlock()
+						// The collector drains until resolvedChan is closed after
+						// all workers exit, so this send can't block forever and a
+						// find is never lost to a shutdown race.
+						resolvedChan <- domain
+					}
+					return false
+				}()
+				if stop {
+					return
 				}
 			}
 		}()
@@ -1012,6 +1077,7 @@ func main() {
 			select {
 			case workChan <- name:
 				generatedCount.Add(1)
+				pending.Add(1)
 				return true
 			case <-shutdownCtx.Done():
 				return false
@@ -1024,20 +1090,53 @@ func main() {
 			}
 		}
 		exactCursor.Store(int64(len(exact)))
-		for i, seed := range seeds {
-			seedCursor.Store(int64(i))
-			if !emit(seed) {
+		expanded := make(map[string]struct{})
+		round := seeds
+		for level := 1; ; level++ {
+			roundMu.Lock()
+			curSeeds = round
+			seedCursor.Store(0)
+			roundMu.Unlock()
+			for i, seed := range round {
+				seedCursor.Store(int64(i))
+				expanded[seed] = struct{}{}
+				if !emit(seed) {
+					return
+				}
+				parts, root, ok := splitDomain(seed)
+				if !ok {
+					continue
+				}
+				if !generate(parts, root, words, emit) {
+					return
+				}
+			}
+			seedCursor.Store(int64(len(round)))
+			if level >= *depth {
 				return
 			}
-			parts, root, ok := splitDomain(seed)
-			if !ok {
-				continue
+			for pending.Load() > 0 {
+				if !sleepCtx(shutdownCtx, 20*time.Millisecond) {
+					return
+				}
 			}
-			if !generate(parts, root, words, emit) {
+			roundMu.Lock()
+			finds := roundFinds
+			roundFinds = nil
+			roundMu.Unlock()
+			var next []string
+			for _, f := range finds {
+				if _, done := expanded[f]; !done {
+					next = append(next, f)
+				}
+			}
+			if len(next) == 0 {
 				return
 			}
+			sort.Strings(next)
+			log.Printf("🔁 Round %d: expanding %d names found in round %d.", level+1, len(next), level)
+			round = next
 		}
-		seedCursor.Store(int64(len(seeds)))
 	}()
 
 	log.Println("🔥 Processing domains...")
@@ -1106,9 +1205,11 @@ func main() {
 		// that was mid-generation). Already-generated names that never got a
 		// lookup are kept as exact names so they aren't expanded a second time.
 		var remSeeds, remExact []string
-		if c := int(seedCursor.Load()); c < len(seeds) {
-			remSeeds = seeds[c:]
+		roundMu.Lock()
+		if c := int(seedCursor.Load()); c < len(curSeeds) {
+			remSeeds = curSeeds[c:]
 		}
+		roundMu.Unlock()
 		seen := make(map[string]struct{})
 		for _, s := range remSeeds {
 			seen[s] = struct{}{}
