@@ -36,7 +36,13 @@ what you found; it gives you back the neighbours.
 - **Resumable.** Interrupt a long run and it picks up where it stopped instead
   of starting over.
 - **Filters wildcard DNS.** Names that only answer because of a `*.` record are
-  detected and dropped, so a wildcard zone doesn't bury the real hosts.
+  detected and dropped, so a wildcard zone doesn't bury the real hosts. That
+  includes nested wildcards and ones that rotate through a pool of addresses.
+- **Weeds out lying resolvers.** At startup every resolver is asked about names
+  that can't exist; any that answer anyway (NXDOMAIN hijacking) are dropped
+  before they can fill your results with junk.
+- **Backs off when told to.** A resolver that starts refusing queries slows the
+  whole scan down instead of silently costing you hosts.
 - **Doesn't waste queries.** Overlapping permutations are looked up once, as a
   single A query, without your system's search domains tacked on.
 - **Pipes both ways.** Seeds in on stdin, new finds out on stdout.
@@ -128,6 +134,7 @@ dns-helix -s subdomains.txt -w custom_words.txt -r my_resolvers.txt
 | `-retries` | `2` | Attempts per name before calling it dead |
 | `-pre-validate` | off | Check seeds resolve before generating from them |
 | `-keep-wildcards` | off | Keep names that only resolve through wildcard DNS |
+| `-no-resolver-check` | off | Skip the startup check that drops NXDOMAIN-hijacking resolvers |
 | `-resume` | — | Continue from this file if it exists; save to it on Ctrl+C |
 | `-version` | — | Print version and exit |
 

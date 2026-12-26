@@ -391,17 +391,21 @@ const (
 // lookup resolves name's A records. The name is queried fully qualified so the
 // system resolver's search domains are never appended (which would cost extra
 // queries per miss and can produce false positives). Transient failures are
-// retried against a fresh upstream; a definitive NXDOMAIN is final.
-func lookup(ctx context.Context, r *net.Resolver, name string, attempts int, timeout time.Duration) ([]string, outcome) {
+// retried against a fresh upstream; only NXDOMAIN or an empty answer is final.
+// A REFUSED answer usually means "slow down", so it slows the pacer and is
+// retried with backoff without using up the normal attempts.
+func lookup(ctx context.Context, r *net.Resolver, pace *pacer, name string, attempts int, timeout time.Duration) ([]string, outcome) {
 	fqdn := name + "."
-	for a := 0; a < attempts; a++ {
-		if ctx.Err() != nil {
+	refused := 0
+	for a := 0; a < attempts; {
+		if !pace.wait(ctx) {
 			return nil, cancelled
 		}
 		qctx, cancel := context.WithTimeout(ctx, timeout)
 		ips, err := r.LookupIP(qctx, "ip4", fqdn)
 		cancel()
 		if err == nil && len(ips) > 0 {
+			pace.speedUp()
 			out := make([]string, len(ips))
 			for i, ip := range ips {
 				out[i] = ip.String()
@@ -412,27 +416,74 @@ func lookup(ctx context.Context, r *net.Resolver, name string, attempts int, tim
 			return nil, cancelled
 		}
 		var dnsErr *net.DNSError
-		if errors.As(err, &dnsErr) && !dnsErr.IsTemporary && !dnsErr.IsTimeout {
-			return nil, notFound
+		if errors.As(err, &dnsErr) {
+			if dnsErr.IsNotFound {
+				pace.speedUp()
+				return nil, notFound
+			}
+			if !dnsErr.IsTemporary && !dnsErr.IsTimeout && refused < refusedRetries {
+				refused++
+				pace.slowDown()
+				if !sleepCtx(ctx, refusedBackoff(refused)) {
+					return nil, cancelled
+				}
+				continue
+			}
 		}
+		a++
 	}
 	return nil, notFound
+}
+
+const refusedRetries = 8
+
+func refusedBackoff(n int) time.Duration {
+	d := 50 * time.Millisecond << n
+	if d > 2*time.Second {
+		d = 2 * time.Second
+	}
+	return d/2 + time.Duration(rand.Int63n(int64(d/2)))
+}
+
+func sleepCtx(ctx context.Context, d time.Duration) bool {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-t.C:
+		return true
+	case <-ctx.Done():
+		return false
+	}
 }
 
 // wildcardFilter recognises answers that only exist because a parent zone has
 // a wildcard record. For each parent it looks up a few random names once,
 // remembers the addresses the wildcard hands out, and treats any candidate
 // whose addresses are all from that set as wildcard noise.
+//
+// Some wildcards hand out a different address per query, like a CDN pool.
+// When the probes show that, probing continues until no new addresses turn
+// up. Under any wildcard parent, a candidate with an unseen address is also
+// re-resolved: a real host gives the same answer again, a rotating wildcard
+// doesn't.
 type wildcardFilter struct {
 	attempts int
 	timeout  time.Duration
+	pace     *pacer
 	cache    sync.Map // parent zone -> *wildcardEntry
 }
 
 type wildcardEntry struct {
-	once sync.Once
-	ips  map[string]struct{}
+	once     sync.Once
+	ips      map[string]struct{}
+	rotating bool
 }
+
+const (
+	maxWildcardProbes = 48
+	stableProbes      = 6 // stop once this many probes in a row add no new address
+	recheckLookups    = 3
+)
 
 func (w *wildcardFilter) matches(ctx context.Context, r *net.Resolver, name string, ips []string) bool {
 	dot := strings.IndexByte(name, '.')
@@ -446,29 +497,104 @@ func (w *wildcardFilter) matches(ctx context.Context, r *net.Resolver, name stri
 	}
 	v, _ := w.cache.LoadOrStore(parent, &wildcardEntry{})
 	entry := v.(*wildcardEntry)
-	entry.once.Do(func() { entry.ips = w.probe(ctx, r, parent) })
+	entry.once.Do(func() { entry.ips, entry.rotating = w.probe(ctx, r, parent) })
 	if len(entry.ips) == 0 {
 		return false
 	}
+	if subset(ips, entry.ips) {
+		return true
+	}
+	want := sortedKey(ips)
+	for i := 0; i < recheckLookups; i++ {
+		again, res := lookup(ctx, r, w.pace, name, w.attempts, w.timeout)
+		if res == found && sortedKey(again) != want {
+			return true
+		}
+	}
+	return false
+}
+
+func (w *wildcardFilter) probe(ctx context.Context, r *net.Resolver, parent string) (map[string]struct{}, bool) {
+	set := make(map[string]struct{})
+	rotating := false
+	quiet := 0
+	for i := 0; i < maxWildcardProbes; i++ {
+		if i >= wildcardProbes && (!rotating || quiet >= stableProbes) {
+			break
+		}
+		ips, res := lookup(ctx, r, w.pace, randomLabel()+"."+parent, w.attempts, w.timeout)
+		if res == cancelled {
+			break
+		}
+		if res != found {
+			quiet++
+			continue
+		}
+		added := false
+		for _, ip := range ips {
+			if _, ok := set[ip]; !ok {
+				set[ip] = struct{}{}
+				added = true
+			}
+		}
+		if added && i > 0 && len(set) > 1 {
+			rotating = true
+		}
+		if added {
+			quiet = 0
+		} else {
+			quiet++
+		}
+	}
+	return set, rotating
+}
+
+func subset(ips []string, set map[string]struct{}) bool {
 	for _, ip := range ips {
-		if _, ok := entry.ips[ip]; !ok {
+		if _, ok := set[ip]; !ok {
 			return false
 		}
 	}
 	return true
 }
 
-func (w *wildcardFilter) probe(ctx context.Context, r *net.Resolver, parent string) map[string]struct{} {
-	set := make(map[string]struct{})
-	for i := 0; i < wildcardProbes; i++ {
-		ips, res := lookup(ctx, r, randomLabel()+"."+parent, w.attempts, w.timeout)
-		if res == found {
-			for _, ip := range ips {
-				set[ip] = struct{}{}
+func sortedKey(ips []string) string {
+	s := append([]string(nil), ips...)
+	sort.Strings(s)
+	return strings.Join(s, ",")
+}
+
+// dropHijackers removes resolvers that hand out an address for names that
+// can't exist. Those resolvers rewrite NXDOMAIN (often to an ad or search
+// page) and would make every candidate look real.
+func dropHijackers(resolvers []string, timeout time.Duration) (kept []string, dropped int) {
+	bad := make([]bool, len(resolvers))
+	sem := make(chan struct{}, 50)
+	var wg sync.WaitGroup
+	for i, addr := range resolvers {
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(i int, addr string) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			r := newResolver([]string{addr}, timeout)
+			for p := 0; p < 2; p++ {
+				if _, res := lookup(context.Background(), r, nil, randomLabel()+".com", 2, timeout); res == found {
+					bad[i] = true
+					return
+				}
 			}
+		}(i, addr)
+	}
+	wg.Wait()
+	for i, addr := range resolvers {
+		if bad[i] {
+			dropped++
+		} else {
+			kept = append(kept, addr)
 		}
 	}
-	return set
+	return kept, dropped
 }
 
 func randomLabel() string {
@@ -483,11 +609,22 @@ func randomLabel() string {
 // pacer is a global query-rate limiter. Unlike a shared time.Ticker it never
 // drops ticks while workers are busy, so the configured rate is actually
 // reached, and it does not burst after an idle period.
+//
+// It also backs off when resolvers push back: slowDown halves the rate when a
+// query is refused, and speedUp creeps back toward the configured rate on
+// every answer.
 type pacer struct {
 	mu       sync.Mutex
 	next     time.Time
+	base     time.Duration
 	interval time.Duration
+	lastSlow time.Time
 }
+
+const (
+	maxPaceInterval = 250 * time.Millisecond // never slower than 4 queries a second
+	slowDownEvery   = 250 * time.Millisecond
+)
 
 // newPacer returns nil (unlimited) for a non-positive rate or one too high to
 // express as a non-zero interval.
@@ -499,7 +636,37 @@ func newPacer(perSecond int) *pacer {
 	if interval <= 0 {
 		return nil
 	}
-	return &pacer{interval: interval}
+	return &pacer{base: interval, interval: interval}
+}
+
+func (p *pacer) slowDown() {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if time.Since(p.lastSlow) < slowDownEvery {
+		return
+	}
+	p.lastSlow = time.Now()
+	p.interval *= 2
+	if p.interval > maxPaceInterval {
+		p.interval = maxPaceInterval
+	}
+}
+
+func (p *pacer) speedUp() {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	if p.interval > p.base {
+		p.interval -= p.interval / 50
+		if p.interval < p.base {
+			p.interval = p.base
+		}
+	}
+	p.mu.Unlock()
 }
 
 // wait blocks until the caller may send its next query. It returns false if
@@ -551,6 +718,7 @@ func main() {
 	preValidate := flag.Bool("pre-validate", false, "Pre-validate that base domains are resolvable before generating permutations.")
 	keepWildcards := flag.Bool("keep-wildcards", false, "Keep names that only resolve because of a wildcard DNS record.")
 	resumeFile := flag.String("resume", "", "Resume file: continues from it if it exists, and saves progress to it on Ctrl+C.")
+	noResolverCheck := flag.Bool("no-resolver-check", false, "Skip the startup check that drops resolvers which answer for names that don't exist.")
 	versionFlag := flag.Bool("version", false, "Print version and exit.")
 	flag.Parse()
 
@@ -684,6 +852,19 @@ func main() {
 	const dialTimeout = 1 * time.Second
 	const queryTimeout = 2 * time.Second
 
+	if !*noResolverCheck {
+		kept, dropped := dropHijackers(resolvers, queryTimeout)
+		if dropped > 0 {
+			log.Printf("⚠️  Dropped %d resolver(s) that return addresses for names that don't exist.", dropped)
+		}
+		if len(kept) == 0 {
+			log.Fatalf("❌ Every resolver failed the NXDOMAIN check. Use honest resolvers, or -no-resolver-check to use them anyway.")
+		}
+		resolvers = kept
+	}
+
+	pace := newPacer(*rateLimit)
+
 	if *preValidate && !isResuming {
 		log.Println("🔍 Pre-validation enabled. Checking base domains first...")
 		jobs := make(chan string)
@@ -696,7 +877,7 @@ func main() {
 				defer wg.Done()
 				r := newResolver(resolvers, dialTimeout)
 				for d := range jobs {
-					if _, res := lookup(context.Background(), r, d, *retries, queryTimeout); res == found {
+					if _, res := lookup(context.Background(), r, pace, d, *retries, queryTimeout); res == found {
 						mu.Lock()
 						live[d] = struct{}{}
 						mu.Unlock()
@@ -758,8 +939,7 @@ func main() {
 		inflightMu.Unlock()
 	}
 
-	pace := newPacer(*rateLimit)
-	wildcards := &wildcardFilter{attempts: *retries, timeout: queryTimeout}
+	wildcards := &wildcardFilter{attempts: *retries, timeout: queryTimeout, pace: pace}
 
 	// When stdout is piped, stream each new find so dns-helix can feed the
 	// next tool directly (e.g. `... | dns-helix | httpx`).
@@ -805,12 +985,8 @@ func main() {
 				if _, loaded := attempted.LoadOrStore(domain, struct{}{}); loaded {
 					continue
 				}
-				if !pace.wait(shutdownCtx) {
-					keepInflight(domain)
-					return
-				}
 				attemptedCount.Add(1)
-				ips, res := lookup(shutdownCtx, r, domain, *retries, queryTimeout)
+				ips, res := lookup(shutdownCtx, r, pace, domain, *retries, queryTimeout)
 				switch res {
 				case cancelled:
 					keepInflight(domain)
