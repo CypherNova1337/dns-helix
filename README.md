@@ -41,6 +41,11 @@ what you found; it gives you back the neighbours.
 - **Weeds out lying resolvers.** At startup every resolver is asked about names
   that can't exist; any that answer anyway (NXDOMAIN hijacking) are dropped
   before they can fill your results with junk.
+- **Goes deeper when you ask.** With `-depth 2`, every host found in the first
+  round becomes a seed for a second round, which is how hosts like
+  `db.internal.example.com` turn up from a seed of `www.example.com`.
+- **Finds IPv6-only hosts** with `-6`, which also asks for AAAA records when a
+  name has no IPv4 address.
 - **Backs off when told to.** A resolver that starts refusing queries slows the
   whole scan down instead of silently costing you hosts.
 - **Doesn't waste queries.** Overlapping permutations are looked up once, as a
@@ -98,6 +103,15 @@ dns-helix -s subdomains.txt -pre-validate
 Worth doing when your input came from a scrape. Dead seeds generate thousands of
 permutations of a host that never existed.
 
+**Dig a level deeper, and catch IPv6-only hosts**
+
+```bash
+dns-helix -s subdomains.txt -depth 2 -6
+```
+
+Each extra round only expands names found in the round before, so it costs
+far less than a bigger wordlist. Ctrl+C and `-resume` work across rounds.
+
 **Ease off a fragile network**
 
 ```bash
@@ -133,6 +147,8 @@ dns-helix -s subdomains.txt -w custom_words.txt -r my_resolvers.txt
 | `-l` | `1000` | Max queries per second (`0` = unlimited) |
 | `-retries` | `2` | Attempts per name before calling it dead |
 | `-pre-validate` | off | Check seeds resolve before generating from them |
+| `-depth` | `1` | Expansion rounds; `2` also permutes everything found in round 1 |
+| `-6` | off | Also look up AAAA records for names with no A record |
 | `-keep-wildcards` | off | Keep names that only resolve through wildcard DNS |
 | `-no-resolver-check` | off | Skip the startup check that drops NXDOMAIN-hijacking resolvers |
 | `-resume` | — | Continue from this file if it exists; save to it on Ctrl+C |
