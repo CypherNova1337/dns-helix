@@ -2,11 +2,13 @@ package main
 
 import (
 	"context"
+	"math/rand"
 	"net"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -159,9 +161,20 @@ func TestPacerRate(t *testing.T) {
 }
 
 // fakeDNS answers A queries from a fixed table. A key starting with "*."
-// acts as a wildcard for any deeper name.
+// acts as a wildcard for any deeper name, and a comma-separated value
+// answers with one of its addresses at random.
 func fakeDNS(t *testing.T, records map[string]string) string {
+	return fakeDNSWith(t, records, fakeOpts{})
+}
+
+type fakeOpts struct {
+	refuseFirst int64  // answer the first N queries with REFUSED
+	hijack      string // answer NXDOMAIN with this address instead
+}
+
+func fakeDNSWith(t *testing.T, records map[string]string, opts fakeOpts) string {
 	t.Helper()
+	var served atomic.Int64
 	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -193,7 +206,15 @@ func fakeDNS(t *testing.T, records map[string]string) string {
 				Header:    dnsmessage.Header{ID: msg.ID, Response: true, Authoritative: true, RCode: dnsmessage.RCodeSuccess},
 				Questions: msg.Questions,
 			}
-			if !ok {
+			if !ok && opts.hijack != "" {
+				ip, ok = opts.hijack, true
+			}
+			if pool := strings.Split(ip, ","); len(pool) > 1 {
+				ip = pool[rand.Intn(len(pool))]
+			}
+			if served.Add(1) <= opts.refuseFirst {
+				resp.RCode = dnsmessage.RCodeRefused
+			} else if !ok {
 				resp.RCode = dnsmessage.RCodeNameError
 			} else if q.Type == dnsmessage.TypeA {
 				var a [4]byte
@@ -221,16 +242,16 @@ func TestLookupAndWildcardFilter(t *testing.T) {
 	r := newResolver([]string{addr}, time.Second)
 	ctx := context.Background()
 
-	if ips, res := lookup(ctx, r, "real.example.com", 2, time.Second); res != found || ips[0] != "10.0.0.1" {
+	if ips, res := lookup(ctx, r, nil, "real.example.com", 2, time.Second); res != found || ips[0] != "10.0.0.1" {
 		t.Fatalf("real: %v %v", ips, res)
 	}
-	if _, res := lookup(ctx, r, "nope.example.com", 2, time.Second); res != notFound {
+	if _, res := lookup(ctx, r, nil, "nope.example.com", 2, time.Second); res != notFound {
 		t.Fatalf("nope: %v", res)
 	}
 
 	wf := &wildcardFilter{attempts: 2, timeout: time.Second}
 	check := func(name string) bool {
-		ips, res := lookup(ctx, r, name, 2, time.Second)
+		ips, res := lookup(ctx, r, nil, name, 2, time.Second)
 		if res != found {
 			t.Fatalf("%s did not resolve", name)
 		}
@@ -248,8 +269,53 @@ func TestLookupAndWildcardFilter(t *testing.T) {
 
 	cctx, cancel := context.WithCancel(ctx)
 	cancel()
-	if _, res := lookup(cctx, r, "real.example.com", 2, time.Second); res != cancelled {
+	if _, res := lookup(cctx, r, nil, "real.example.com", 2, time.Second); res != cancelled {
 		t.Fatalf("cancelled ctx: %v", res)
+	}
+}
+
+func TestLookupRetriesRefused(t *testing.T) {
+	addr := fakeDNSWith(t, map[string]string{"real.example.com": "10.0.0.1"}, fakeOpts{refuseFirst: 12})
+	r := newResolver([]string{addr}, time.Second)
+	p := newPacer(1000)
+	if ips, res := lookup(context.Background(), r, p, "real.example.com", 1, time.Second); res != found || ips[0] != "10.0.0.1" {
+		t.Fatalf("REFUSED should be retried, got %v %v", ips, res)
+	}
+	if p.interval <= p.base {
+		t.Fatalf("pacer should have slowed down after REFUSED: %v", p.interval)
+	}
+}
+
+func TestRotatingWildcard(t *testing.T) {
+	addr := fakeDNS(t, map[string]string{
+		"*.cdn.example.com":    "10.8.0.1,10.8.0.2,10.8.0.3,10.8.0.4,10.8.0.5,10.8.0.6,10.8.0.7,10.8.0.8",
+		"shop.cdn.example.com": "10.0.0.5",
+	})
+	r := newResolver([]string{addr}, time.Second)
+	ctx := context.Background()
+	wf := &wildcardFilter{attempts: 2, timeout: time.Second}
+	for i := 0; i < 20; i++ {
+		name := randomLabel() + ".cdn.example.com"
+		ips, res := lookup(ctx, r, nil, name, 2, time.Second)
+		if res != found {
+			t.Fatalf("%s did not resolve", name)
+		}
+		if !wf.matches(ctx, r, name, ips) {
+			t.Fatalf("%s (%v) slipped through the rotating wildcard", name, ips)
+		}
+	}
+	ips, _ := lookup(ctx, r, nil, "shop.cdn.example.com", 2, time.Second)
+	if wf.matches(ctx, r, "shop.cdn.example.com", ips) {
+		t.Fatal("a real host under a rotating wildcard must be kept")
+	}
+}
+
+func TestDropHijackers(t *testing.T) {
+	honest := fakeDNS(t, map[string]string{"real.example.com": "10.0.0.1"})
+	hijack := fakeDNSWith(t, map[string]string{"real.example.com": "10.0.0.1"}, fakeOpts{hijack: "10.6.6.6"})
+	kept, dropped := dropHijackers([]string{honest, hijack}, time.Second)
+	if dropped != 1 || len(kept) != 1 || kept[0] != honest {
+		t.Fatalf("kept %v, dropped %d", kept, dropped)
 	}
 }
 
