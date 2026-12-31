@@ -776,10 +776,10 @@ func main() {
 
 	// --- Input validation: bad flags should be a clean error, never a panic. ---
 	if *threads < 1 {
-		log.Fatalf("❌ -t (threads) must be at least 1, got %d", *threads)
+		log.Fatalf("-t (threads) must be at least 1, got %d", *threads)
 	}
 	if *rateLimit < 0 {
-		log.Fatalf("❌ -l (rate limit) cannot be negative, got %d", *rateLimit)
+		log.Fatalf("-l (rate limit) cannot be negative, got %d", *rateLimit)
 	}
 	if *retries < 1 {
 		*retries = 1
@@ -789,7 +789,7 @@ func main() {
 	}
 	lookupIPv6 = *ipv6
 
-	log.Println("🚀 Starting DNS-Helix...")
+	log.Println("Starting DNS-Helix...")
 
 	// --- Load the work: either a resume file, or fresh seeds. ---
 	var seeds, exact []string
@@ -805,7 +805,7 @@ func main() {
 	if isResuming {
 		lines, err := readLines(*resumeFile)
 		if err != nil {
-			log.Fatalf("❌ Could not read resume file: %v", err)
+			log.Fatalf("Could not read resume file: %v", err)
 		}
 		seeds, exact = parseResume(lines)
 		log.Printf("Resuming scan from %s: %d seeds to expand, %d names to resolve.", *resumeFile, len(seeds), len(exact))
@@ -820,25 +820,25 @@ func main() {
 		if *subdomainsFile != "" {
 			lines, err = readLines(*subdomainsFile)
 			if err != nil {
-				log.Fatalf("❌ Could not read subdomains file: %v", err)
+				log.Fatalf("Could not read subdomains file: %v", err)
 			}
 		} else if !isTerminal(os.Stdin) {
-			log.Println("📖 Reading base subdomains from stdin...")
+			log.Println("Reading base subdomains from stdin...")
 			data, err := io.ReadAll(os.Stdin)
 			if err != nil {
-				log.Fatalf("❌ Could not read from stdin: %v", err)
+				log.Fatalf("Could not read from stdin: %v", err)
 			}
 			lines = parseLines(string(data))
 		} else {
-			log.Fatalf("❌ No subdomains provided. Use -s or -resume, or pipe input.")
+			log.Fatalf("No subdomains provided. Use -s or -resume, or pipe input.")
 		}
 		var skipped int
 		seeds, skipped = loadSeeds(lines)
 		if skipped > 0 {
-			log.Printf("⚠️  Skipped %d input lines that aren't usable hostnames (IPs, bare TLDs, malformed).", skipped)
+			log.Printf("warning:  Skipped %d input lines that aren't usable hostnames (IPs, bare TLDs, malformed).", skipped)
 		}
 		if len(seeds) == 0 {
-			log.Fatalf("❌ No base domains to process.")
+			log.Fatalf("No base domains to process.")
 		}
 		log.Printf("Loaded %d domains to process.", len(seeds))
 	}
@@ -854,7 +854,7 @@ func main() {
 			rawWords = parseLines(embeddedWords)
 			log.Printf("Loaded %d words from built-in wordlist.", len(rawWords))
 		} else {
-			log.Printf("⚠️  Could not read wordlist file (%v); continuing with number/prefix mutations only.", err)
+			log.Printf("warning:  Could not read wordlist file (%v); continuing with number/prefix mutations only.", err)
 		}
 	} else {
 		log.Printf("Loaded %d words from wordlist.", len(rawWords))
@@ -876,7 +876,7 @@ func main() {
 			resolvers = parseLines(embeddedResolvers)
 			log.Printf("Loaded %d DNS resolvers from built-in list.", len(resolvers))
 		} else {
-			log.Fatalf("❌ Could not read resolvers file: %v", err)
+			log.Fatalf("Could not read resolvers file: %v", err)
 		}
 	}
 	for i, r := range resolvers {
@@ -885,7 +885,7 @@ func main() {
 		}
 	}
 	if len(resolvers) == 0 {
-		log.Fatalf("❌ No DNS resolvers loaded from %s.", *resolversFile)
+		log.Fatalf("No DNS resolvers loaded from %s.", *resolversFile)
 	}
 	log.Printf("Loaded %d DNS resolvers.", len(resolvers))
 
@@ -895,10 +895,10 @@ func main() {
 	if !*noResolverCheck {
 		kept, dropped := dropHijackers(resolvers, queryTimeout)
 		if dropped > 0 {
-			log.Printf("⚠️  Dropped %d resolver(s) that return addresses for names that don't exist.", dropped)
+			log.Printf("warning:  Dropped %d resolver(s) that return addresses for names that don't exist.", dropped)
 		}
 		if len(kept) == 0 {
-			log.Fatalf("❌ Every resolver failed the NXDOMAIN check. Use honest resolvers, or -no-resolver-check to use them anyway.")
+			log.Fatalf("Every resolver failed the NXDOMAIN check. Use honest resolvers, or -no-resolver-check to use them anyway.")
 		}
 		resolvers = kept
 	}
@@ -906,7 +906,7 @@ func main() {
 	pace := newPacer(*rateLimit)
 
 	if *preValidate && !isResuming {
-		log.Println("🔍 Pre-validation enabled. Checking base domains first...")
+		log.Println("Pre-validation enabled. Checking base domains first...")
 		jobs := make(chan string)
 		var mu sync.Mutex
 		live := make(map[string]struct{}, len(seeds))
@@ -937,7 +937,7 @@ func main() {
 				valid = append(valid, d)
 			}
 		}
-		log.Printf("✅ Pre-validation complete. %d of %d base domains are valid.", len(valid), len(seeds))
+		log.Printf("Pre-validation complete. %d of %d base domains are valid.", len(valid), len(seeds))
 		seeds = valid
 		if len(seeds) == 0 {
 			log.Println("No valid base domains to process. Exiting.")
@@ -1134,12 +1134,12 @@ func main() {
 				return
 			}
 			sort.Strings(next)
-			log.Printf("🔁 Round %d: expanding %d names found in round %d.", level+1, len(next), level)
+			log.Printf("Round %d: expanding %d names found in round %d.", level+1, len(next), level)
 			round = next
 		}
 	}()
 
-	log.Println("🔥 Processing domains...")
+	log.Println("Processing domains...")
 	startTime := time.Now()
 	sigs := make(chan os.Signal, 1)
 	signal.Notify(sigs, syscall.SIGINT, syscall.SIGTERM)
@@ -1164,7 +1164,7 @@ func main() {
 			if showProgress {
 				fmt.Fprintln(os.Stderr)
 			}
-			log.Println("⚠️  Ctrl+C detected. Shutting down (press again to quit immediately)...")
+			log.Println("warning:  Ctrl+C detected. Shutting down (press again to quit immediately)...")
 			go func() {
 				<-sigs
 				fmt.Fprintln(os.Stderr)
@@ -1180,7 +1180,7 @@ func main() {
 			if elapsed > 0 {
 				qps = float64(attemptedCount.Load()) / elapsed
 			}
-			fmt.Fprintf(os.Stderr, "\r💡 Generated: %-8d | Attempted: %-8d | Resolved: %-5d | Wildcard: %-5d | %.0f q/s   ",
+			fmt.Fprintf(os.Stderr, "\rGenerated: %-8d | Attempted: %-8d | Resolved: %-5d | Wildcard: %-5d | %.0f q/s   ",
 				generatedCount.Load(), attemptedCount.Load(), resolvedCount.Load(), wildcardCount.Load(), qps)
 		}
 	}
@@ -1243,9 +1243,9 @@ func main() {
 				_ = os.Remove(*resumeFile)
 			}
 		} else if err := writeResume(resumePath, remSeeds, remExact); err != nil {
-			log.Printf("❌ Could not write resume file: %v", err)
+			log.Printf("Could not write resume file: %v", err)
 		} else {
-			log.Printf("✅ Saved %d seeds and %d pending names to %s.", len(remSeeds), len(remExact), resumePath)
+			log.Printf("Saved %d seeds and %d pending names to %s.", len(remSeeds), len(remExact), resumePath)
 			log.Printf("   Continue with: dns-helix -resume %s", resumePath)
 		}
 	} else if isResuming {
@@ -1256,7 +1256,7 @@ func main() {
 	// anew-style output: merge with whatever the output file already holds.
 	finalMap := make(map[string]struct{}, len(foundSubdomains))
 	if existing, err := readLines(*outputFile); err == nil {
-		log.Printf("📖 Found existing output file. Merging %d domains.", len(existing))
+		log.Printf("Found existing output file. Merging %d domains.", len(existing))
 		for _, d := range existing {
 			finalMap[d] = struct{}{}
 		}
@@ -1275,8 +1275,8 @@ func main() {
 		out.WriteString(d + "\n")
 	}
 	if err := writeFileAtomic(*outputFile, out.String()); err != nil {
-		log.Fatalf("❌ Could not write output file: %v", err)
+		log.Fatalf("Could not write output file: %v", err)
 	}
-	log.Printf("✨ %d resolved this run, %d unique in total.", len(foundSubdomains), len(finalDomains))
-	log.Printf("🎉 Success! All unique results saved to %s", *outputFile)
+	log.Printf("%d resolved this run, %d unique in total.", len(foundSubdomains), len(finalDomains))
+	log.Printf("Success! All unique results saved to %s", *outputFile)
 }
