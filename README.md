@@ -8,27 +8,26 @@ Guesses subdomain names that probably exist, then checks which ones really do.
 
 ## Overview
 
-Subdomain enumeration usually finds the obvious names, the ones in certificate
-logs, in search results, in somebody's old scrape. Those are the names everyone
-already has.
+Normal subdomain enumeration finds the names that are already out there:
+cert logs, search results, somebody's old scrape. Everyone running the same
+tools has those same names.
 
-The interesting hosts are often the ones nobody published. If a company runs
-`api.example.com`, there is a fair chance they also run `api-dev`, `api2`,
-`api-staging`, `api.eu` or `dev-api`. Nothing lists those anywhere. They exist
-because someone needed a second one and followed the same naming habit.
+The fun ones are usually the hosts nobody published. If there's an
+`api.example.com` there's a decent chance there's also an `api-dev`, `api2`,
+`api-staging` or `api.eu`. They're not listed anywhere, they exist because
+somebody needed another one and stuck to the same naming habit.
 
-DNS-Helix builds those names and tests them. Give it the subdomains you already
-know and it generates variations, swapping and inserting words, dash-joining
-them (`api-dev`, `dev-api`), stepping numbers (`web01` → `web02`), adding
-environment and region prefixes: then resolves the whole set at speed to see
-which ones answer.
+DNS-Helix makes those names and checks them. Give it the subdomains you
+already have and it builds variations (swapping and adding words,
+`api-dev` / `dev-api`, `web01` to `web02`, env and region prefixes) and
+then resolves all of them fast to see what actually answers.
 
-It is the step *after* your usual enumeration, not a replacement for it. Feed it
-what you found; it gives you back the neighbours.
+Run it after your usual enumeration, not instead of it. You give it what
+you found, it gives you the neighbours.
 
 ## Why
 
-- **Generates candidates, doesn't just resolve a list** you had to build
+- Generates candidates, doesn't just resolve a list you had to build
   yourself.
 - Works straight out of the box. A curated permutation wordlist and a
   vetted resolver list are compiled into the binary, so a scan runs from any
@@ -41,16 +40,16 @@ what you found; it gives you back the neighbours.
 - Weeds out lying resolvers. At startup every resolver is asked about names
   that can't exist; any that answer anyway (NXDOMAIN hijacking) are dropped
   before they can fill your results with junk.
-- **Goes deeper when you ask.** With `-depth 2`, every host found in the first
+- Goes deeper when you ask. With `-depth 2`, every host found in the first
   round becomes a seed for a second round, which is how hosts like
   `db.internal.example.com` turn up from a seed of `www.example.com`.
-- **Finds IPv6-only hosts** with `-6`, which also asks for AAAA records when a
+- Finds IPv6-only hosts with `-6`, which also asks for AAAA records when a
   name has no IPv4 address.
-- **Backs off when told to.** A resolver that starts refusing queries slows the
+- Backs off when told to. A resolver that starts refusing queries slows the
   whole scan down instead of silently costing you hosts.
-- **Doesn't waste queries.** Overlapping permutations are looked up once, as a
+- Doesn't waste queries. Overlapping permutations are looked up once, as a
   single A query, without your system's search domains tacked on.
-- **Pipes both ways.** Seeds in on stdin, new finds out on stdout.
+- Pipes both ways. Seeds in on stdin, new finds out on stdout.
 - Retries before giving up, so one flaky resolver doesn't turn a live host
   into a false negative.
 
@@ -156,15 +155,15 @@ dns-helix -s subdomains.txt -w custom_words.txt -r my_resolvers.txt
 
 ## Things to know
 
-- **Garbage in, garbage out.** Permutations are built from your seeds, so a good
+- Garbage in, garbage out. Permutations are built from your seeds, so a good
   seed list matters more than any flag here.
 - Your ISP's resolver will not cope. The bundled resolver list exists
   because a home router falls over well before 1000 queries per second. Keep it
   unless you have something better.
-- **A name that resolves isnt necessarily a live service.** Wildcard answers
+- A name that resolves isnt necessarily a live service. Wildcard answers
   are filtered, but a resolving name can still point at nothing useful. Probe
   the results with `httpx` or similar before getting excited.
-- **This is loud.** Thousands of DNS queries is not a subtle thing to do.
+- This is loud. Thousands of DNS queries is not a subtle thing to do.
 
 ## Authorised use
 
