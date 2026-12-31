@@ -6,9 +6,9 @@ Guesses subdomain names that probably exist, then checks which ones really do.
 ![go](https://img.shields.io/badge/go-1.24%2B-00ADD8?style=flat-square)
 ![release](https://img.shields.io/badge/release-v1.1.0-brightgreen?style=flat-square)
 
-## What it does
+## Overview
 
-Subdomain enumeration usually finds the obvious names — the ones in certificate
+Subdomain enumeration usually finds the obvious names, the ones in certificate
 logs, in search results, in somebody's old scrape. Those are the names everyone
 already has.
 
@@ -18,27 +18,27 @@ The interesting hosts are often the ones nobody published. If a company runs
 because someone needed a second one and followed the same naming habit.
 
 DNS-Helix builds those names and tests them. Give it the subdomains you already
-know and it generates variations — swapping and inserting words, dash-joining
+know and it generates variations, swapping and inserting words, dash-joining
 them (`api-dev`, `dev-api`), stepping numbers (`web01` → `web02`), adding
-environment and region prefixes — then resolves the whole set at speed to see
+environment and region prefixes: then resolves the whole set at speed to see
 which ones answer.
 
 It is the step *after* your usual enumeration, not a replacement for it. Feed it
 what you found; it gives you back the neighbours.
 
-## Why you'd use it
+## Why
 
 - **Generates candidates, doesn't just resolve a list** you had to build
   yourself.
-- **Works straight out of the box.** A curated permutation wordlist and a
+- Works straight out of the box. A curated permutation wordlist and a
   vetted resolver list are compiled into the binary, so a scan runs from any
   directory with no extra files.
-- **Resumable.** Interrupt a long run and it picks up where it stopped instead
+- Resumable. Interrupt a long run and it picks up where it stopped instead
   of starting over.
-- **Filters wildcard DNS.** Names that only answer because of a `*.` record are
+- Filters wildcard DNS. Names that only answer because of a `*.` record are
   detected and dropped, so a wildcard zone doesn't bury the real hosts. That
   includes nested wildcards and ones that rotate through a pool of addresses.
-- **Weeds out lying resolvers.** At startup every resolver is asked about names
+- Weeds out lying resolvers. At startup every resolver is asked about names
   that can't exist; any that answer anyway (NXDOMAIN hijacking) are dropped
   before they can fill your results with junk.
 - **Goes deeper when you ask.** With `-depth 2`, every host found in the first
@@ -51,7 +51,7 @@ what you found; it gives you back the neighbours.
 - **Doesn't waste queries.** Overlapping permutations are looked up once, as a
   single A query, without your system's search domains tacked on.
 - **Pipes both ways.** Seeds in on stdin, new finds out on stdout.
-- **Retries before giving up**, so one flaky resolver doesn't turn a live host
+- Retries before giving up, so one flaky resolver doesn't turn a live host
   into a false negative.
 
 ## Install
@@ -151,17 +151,17 @@ dns-helix -s subdomains.txt -w custom_words.txt -r my_resolvers.txt
 | `-6` | off | Also look up AAAA records for names with no A record |
 | `-keep-wildcards` | off | Keep names that only resolve through wildcard DNS |
 | `-no-resolver-check` | off | Skip the startup check that drops NXDOMAIN-hijacking resolvers |
-| `-resume` | — | Continue from this file if it exists; save to it on Ctrl+C |
-| `-version` | — | Print version and exit |
+| `-resume` | | Continue from this file if it exists; save to it on Ctrl+C |
+| `-version` | | Print version and exit |
 
-## Good to know
+## Things to know
 
 - **Garbage in, garbage out.** Permutations are built from your seeds, so a good
   seed list matters more than any flag here.
-- **Your ISP's resolver will not cope.** The bundled resolver list exists
+- Your ISP's resolver will not cope. The bundled resolver list exists
   because a home router falls over well before 1000 queries per second. Keep it
   unless you have something better.
-- **A name that resolves isn't necessarily a live service.** Wildcard answers
+- **A name that resolves isnt necessarily a live service.** Wildcard answers
   are filtered, but a resolving name can still point at nothing useful. Probe
   the results with `httpx` or similar before getting excited.
 - **This is loud.** Thousands of DNS queries is not a subtle thing to do.
@@ -169,8 +169,8 @@ dns-helix -s subdomains.txt -w custom_words.txt -r my_resolvers.txt
 ## Authorised use
 
 Run it against domains you own or that are in scope for an engagement or bounty
-programme you're part of.
+programme your part of.
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MIT, see [LICENSE](LICENSE).
